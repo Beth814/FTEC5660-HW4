@@ -34,53 +34,173 @@ load_dotenv()
 # =============================================================================
 
 
-def table_to_text(table_html: str) -> str:
-    """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
+from bs4 import BeautifulSoup, NavigableString
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from rank_bm25 import BM25Okapi
 
-    Put each value on a line (at most 400 characters) together with its row label and its column
-    header, e.g. "Revenue | 2025: 2,710.4 | 2024: 2,629.1", one table row per line, keep the text of
-    every cell unchanged, and include the caption (it holds the unit) in the output. Do not call the
-    LLM here.
-    """
-    ### YOUR CODE HERE
-    return ""
+
+# Ordinary runs use the complete retriever. The ablation driver selects earlier stages.
+STAGE = 5
+SPLITTER = RecursiveCharacterTextSplitter(chunk_size=950, chunk_overlap=100)
+COMPANY_NAMES = {}
+NAME_STOP = set("What Which Who How At In On For Chief Executive Financial Officer December USD FY Q4".split())
+IGNORED_TERMS = set("""
+what which who how much many did does do was were is at in of to from on for by an a the and or its
+company companies higher more held hold have has had as that their share shares end year fiscal
+december usd million millions percent report reports reported give set generate earn spend value
+""".split())
+
+
+def table_to_text(table_html: str) -> str:
+    table = BeautifulSoup(table_html, "html.parser").find("table")
+    if table is None:
+        return ""
+    rows = [[cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"], recursive=False)]
+            for row in table.find_all("tr")]
+    caption = table.find("caption")
+    lines = [caption.get_text(" ", strip=True)] if caption else []
+    if rows:
+        for row in rows[1:]:
+            if row:
+                pairs = [f"{col}: {value}" for col, value in zip(rows[0][1:], row[1:])]
+                lines.append(" | ".join([row[0], *pairs]))
+    return "\n".join(lines)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
-    """Task 1.2: split one document into chunks of at most MAX_CHUNK_CHARS characters.
-
-    Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
-    "doc_type" (one of DOC_TYPES). Do not call the LLM here.
-    """
-    ### YOUR CODE HERE
-    return []
+    soup = BeautifulSoup(html, "html.parser")
+    heading = soup.find("h1")
+    name = re.sub(r"\s*\([^()]*\)\s*$", "", heading.get_text(" ", strip=True)).strip()
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    subtitle = heading.find_next(["p", "h2"])
+    heading_text = (subtitle.get_text(" ", strip=True) if subtitle else "") + " " + title
+    doc_type = "annual_report"
+    if re.search(r"earnings (conference )?call", heading_text, re.I):
+        doc_type = "earnings_call"
+    elif re.search(r"results review|equity research", heading_text, re.I):
+        doc_type = "research_report"
+    year = re.search(r"(?:FY\s*)?((?:19|20)\d{2})\b", heading_text, re.I)
+    meta = dict(source=file_name, company=name, fiscal_year=int(year[1]) if year else None,
+                doc_type=doc_type)
+    COMPANY_NAMES[company_key(name)] = name
+    if STAGE >= 1:
+        for table in soup.find_all("table"):
+            table.replace_with(NavigableString("\n" + table_to_text(str(table)) + "\n"))
+    text = soup.get_text("\n", strip=True)
+    return [Document(page_content=part, metadata=dict(meta)) for part in SPLITTER.split_text(text)]
 
 
 def parse_query(question: str) -> dict:
-    """Task 2.2: {"companies": [names], "fiscal_year": int or None, "doc_type": one of DOC_TYPES}.
+    if STAGE < 2:
+        return {}
+    lower = question.lower()
+    year = re.search(r"(?:fy\s*)?((?:19|20)\d{2})\b", lower)
+    if re.search(r"earnings (?:conference )?call|conference call|management guid", lower):
+        kind = "earnings_call"
+    elif re.search(r"\b(?:broker|forecast|rating|target price|results review|equity research|estimate)", lower):
+        kind = "research_report"
+    else:
+        kind = "annual_report"
 
-    The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
-    """
-    ### YOUR CODE HERE
-    return {}
+    # Capture title-cased entities, including absent companies. Retain a known company
+    # inside a longer phrase; exclude third parties by the roles they play in the question.
+    names = []
+    clean = re.sub(r"\b(?:FY\d{4}|Q[1-4])\b", " ", question)
+    for match in re.finditer(r"\b[A-Z][\w.-]*(?:\s+[A-Z][\w.-]*)*", clean):
+        words = [w.strip(".") for w in match[0].split() if w.strip(".") not in NAME_STOP]
+        if not words:
+            continue
+        candidate = " ".join(words)
+        key = company_key(candidate)
+        if not key:
+            continue
+        if key in COMPANY_NAMES:
+            names.append(candidate)
+            continue
+        if re.search(r"\b(securities|equity research|capital|audit)\b", key):
+            continue
+        # Unknown companies usually appear as a possessive, an operand of a comparison,
+        # or the subject after did/does/is. Other capitalised phrases may be locations.
+        before, after = clean[:match.start()].rstrip(), clean[match.end():]
+        if re.match(r"['’]s?\b|['’]\s", after) or re.search(r"\b(?:did|does|is|was|were|or|audited)\s*$|:$", before, re.I):
+            names.append(candidate)
+    return dict(companies=list(dict.fromkeys(names)), fiscal_year=int(year[1]) if year else None, doc_type=kind)
 
 
 def build_index(chunks: list[Document]) -> Any:
-    """Task 2: index the chunks of the whole corpus (the output of chunk_document), once per run.
+    texts = [c.page_content.lower().split() for c in chunks]
+    return chunks, BM25Okapi(texts) if texts else None
 
-    Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
-    """
-    ### YOUR CODE HERE
-    return None
+
+def metric_terms(text):
+    words = re.findall(r"[a-z]+", re.sub(r"\bfy\d+", " ", text.lower()))
+    return {w.removesuffix("s") for w in words if w not in IGNORED_TERMS and len(w) > 2}
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
-    """Tasks 2 and 3: at most MAX_RETRIEVED of the chunks given to build_index, best first.
+    chunks, bm25 = index
+    if not chunks:
+        return []
+    scores = bm25.get_scores(question.lower().split())
+    order = sorted(range(len(chunks)), key=lambda i: -scores[i])
+    if STAGE < 2:
+        return [chunks[i] for i in order[:MAX_RETRIEVED]]
+    parsed = parse_query(question)
+    names = [company_key(n) for n in parsed["companies"]]
+    year, kind = parsed["fiscal_year"], parsed["doc_type"]
+    groups = {}
+    for name in names:
+        candidates = [i for i in order if company_key(chunks[i].metadata["company"]) == name
+                      and chunks[i].metadata["doc_type"] == kind]
+        if year is not None:
+            if kind == "annual_report":
+                exact = [i for i in candidates if chunks[i].metadata["fiscal_year"] == year]
+                candidates = exact or [i for i in candidates if chunks[i].metadata["fiscal_year"] == year + 1]
+            else:
+                candidates = [i for i in candidates if re.search(rf"(?<!\d){year}(?!\d)", chunks[i].page_content)
+                              or chunks[i].metadata["fiscal_year"] == year]
+        groups[name] = candidates
+    if not groups or any(not g for g in groups.values()):
+        return [] if STAGE >= 5 else [chunks[i] for i in order[:MAX_RETRIEVED]]
+    allowed = {i for group in groups.values() for i in group}
+    ranked = [i for i in order if i in allowed]
+    terms = metric_terms(question)
+    for name in names:
+        terms -= metric_terms(name)
+    if STAGE >= 3:
+        # Prefer evidence that puts several requested words together on one line.
+        # A table row also directly pairs the measure with its values and year.
+        def evidence_score(i):
+            best = 0
+            for line in chunks[i].page_content.splitlines():
+                row = "|" in line
+                label = line.split("|", 1)[0] if row else line
+                overlap = terms & metric_terms(label)
+                weight = len(overlap) * (2 if row else 1)
+                if row and overlap and metric_terms(label) <= terms:
+                    weight += 3
+                best = max(best, weight)
+            return best, scores[i]
 
-    Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
-    """
-    ### YOUR CODE HERE
-    return []
+        ranked.sort(key=evidence_score, reverse=True)
+    first = []
+    if STAGE >= 4 and len(groups) > 1:
+        for group in groups.values():
+            candidates = set(group)
+            first.append(next(i for i in ranked if i in candidates))
+    selected = list(dict.fromkeys(first + ranked))[:MAX_RETRIEVED]
+    if STAGE >= 5:
+        vocab = metric_terms(" ".join(chunks[i].page_content for i in selected))
+        # Financial questions use reporting verbs and inflections that can differ
+        # from the evidence. Keep these ordinary differences out of the novelty test.
+        role_words = metric_terms("headquartered headquarters audit firm audited auditor financial statements "
+                                  "employees inventory inventories long term borrowing borrowings "
+                                  "announce large management guide programme fourth quarter growth "
+                                  "headcount repurchase broker target price rating results review")
+        unknown = terms - vocab - role_words
+        if kind == "annual_report" and len(unknown) >= 2:
+            return []
+    return [chunks[i] for i in selected]
 
 
 # =============================================================================
